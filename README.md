@@ -116,3 +116,13 @@ port 8000 specifically instead of `Get-Process python | Stop-Process`. Until the
 ## Updating the public content
 `public/*.md` is curated in the private knowledge base and copied here when promoted. After a
 content change, push to `main` (auto-deploys) — the server reloads the corpus on restart.
+
+## Content from the art-platform admin (no deploy needed)
+Each work's page in the art-platform admin is where Anton adds what the Ask may use about it:
+photographs and films ticked public (with captions), facts ticked in the Story step, and writing
+under "For Ask Anton". When he presses **Publish**, the site gets `ask/knowledge.json`, made from
+the store's public part only (no ledger, prices, private notes or locked files can be reached).
+This service fetches that file every 5 minutes (`ASK_STORE_KNOWLEDGE_URL`,
+`ASK_STORE_REFRESH_SECONDS`) and adds its text to `public/` and its photographs and films to
+`media_catalog.json`; the last good copy is kept in `store_knowledge.json`. `/config` shows which
+copy is in use under `store`. Set `ASK_STORE_KNOWLEDGE_URL=off` to answer from this repo alone.
