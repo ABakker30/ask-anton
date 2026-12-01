@@ -23,6 +23,10 @@ Config via environment variables (all optional except the API key):
   ASK_MAX_HISTORY_MSGS   - max prior messages accepted (default 20).
   TURNSTILE_SECRET       - if set, /ask requires a valid Cloudflare Turnstile token.
   TURNSTILE_SITEKEY      - public sitekey, surfaced to the frontend via /config.
+  ASK_STORE_KNOWLEDGE_URL- the art-platform store's published file for the Ask (works, ticked facts,
+                           writing, photographs and films). Default: the art-platform site's
+                           ask/knowledge.json. Set to "off" to answer from ./public alone.
+  ASK_STORE_REFRESH_SECONDS - how often that file is fetched again (default 300).
 """
 
 import os
@@ -31,6 +35,7 @@ import json
 import time
 import threading
 import urllib.request
+import urllib.error
 import urllib.parse
 import datetime
 import pathlib
@@ -104,7 +109,8 @@ def load_media_catalog() -> list:
         return []
 
 
-MEDIA = load_media_catalog()
+BASE_MEDIA = load_media_catalog()
+MEDIA = BASE_MEDIA
 MEDIA_BY_ID = {m["id"]: m for m in MEDIA}
 
 
@@ -128,7 +134,7 @@ def _candidates_text(items: list) -> str:
     return "\n".join(lines)
 
 
-SYSTEM_PROMPT = f"""You are the voice of "Ask Anton," a Q&A guide on the website of the
+SYSTEM_TEMPLATE = f"""You are the voice of "Ask Anton," a Q&A guide on the website of the
 mathematical artist Anton Bakker. Visitors ask about Anton and his sculpture; you answer
 warmly and clearly.
 
@@ -174,10 +180,10 @@ business side aside, but I'm happy to talk about how the pieces are made."
 
 Here is the approved public material about Anton:
 
-{CORPUS}
+{{CORPUS}}
 """
 
-SYSTEM_PROMPT += """
+SYSTEM_TEMPLATE += """
 
 IMAGES AND VIDEOS - you may show the visitor photographs or videos of Anton's work. With each
 question you will be given a short list titled "AVAILABLE MEDIA" - each entry has an id, the piece,
@@ -325,12 +331,15 @@ def _extract_media(text: str):
             if tok and tok in MEDIA_BY_ID and tok not in seen:
                 seen.add(tok)
                 item = MEDIA_BY_ID[tok]
-                media.append({
+                out = {
                     "url": item["url"],
                     "caption": item.get("caption"),
                     "alt": item.get("alt"),
                     "kind": item.get("kind", "image"),
-                })
+                }
+                if item.get("poster"):
+                    out["poster"] = item["poster"]
+                media.append(out)
                 if len(media) >= MAX_MEDIA_PER_ANSWER:
                     break
     return cleaned, media
@@ -404,7 +413,98 @@ def _speakable(text: str) -> str:
 
 # Detects where the model's trailing control lines (MEDIA:/SUGGEST:) begin.
 _CTRL_RE = re.compile(r"(?im)^[ \t>*_\-]*(?:MEDIA|SUGGEST)\s*:")
-_SYSTEM_BLOCK = [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}]
+def _system_block(corpus: str) -> list:
+    return [{"type": "text", "text": SYSTEM_TEMPLATE.replace("{CORPUS}", corpus), "cache_control": {"type": "ephemeral"}}]
+
+
+_SYSTEM_BLOCK = _system_block(CORPUS)
+SYSTEM_PROMPT = _SYSTEM_BLOCK[0]["text"]
+
+
+# ── The art-platform store: what Anton published for the Ask ──────────────────
+# Anton's admin keeps each work's story, ticked facts, writing, photographs and films. When he
+# presses Publish, the site gets ask/knowledge.json, made only from the store's public part. This
+# fetches it every few minutes and adds it to ./public and media_catalog.json; a work's own
+# entries replace nothing here, they are added (a store media id that matches one here wins).
+# The last good copy is kept on disk, so a restart without the network still has it.
+STORE_URL = _env("ASK_STORE_KNOWLEDGE_URL", "https://abakker30.github.io/art-platform/ask/knowledge.json")
+STORE_REFRESH = max(60.0, float(_env("ASK_STORE_REFRESH_SECONDS", "300")))
+STORE_CACHE = APP_DIR / "store_knowledge.json"
+STORE_MAX_BYTES = 5_000_000
+_store = {"generated_at": None, "works": 0, "media": 0, "checked_at": None, "error": None, "sig": None}
+
+
+def _valid_store(kb) -> bool:
+    return (isinstance(kb, dict) and isinstance(kb.get("corpus"), str) and isinstance(kb.get("media"), list))
+
+
+def _apply_store(kb: dict, wait_for_retriever: bool) -> None:
+    """Swap in the prompt and media with the store's part added. The new media index is built
+    first and swapped in when it is ready, so answers never drop to the keyword fallback."""
+    global MEDIA, MEDIA_BY_ID, RETRIEVER, _SYSTEM_BLOCK, SYSTEM_PROMPT
+    sig = (kb.get("generated_at"), len(kb["corpus"]), len(kb["media"]), hash(kb["corpus"]))
+    if sig == _store["sig"]:
+        return
+    extra = [m for m in kb["media"] if isinstance(m, dict) and m.get("id") and str(m.get("url", "")).startswith("https://")]
+    ids = {m["id"] for m in extra}
+    media = [m for m in BASE_MEDIA if m["id"] not in ids] + extra
+    corpus = CORPUS + ("\n\n---\n\n" + kb["corpus"].strip() if kb["corpus"].strip() else "")
+    retriever = RETRIEVER
+    if [m["id"] for m in media] != [m["id"] for m in MEDIA] or media != MEDIA:
+        retriever = Retriever(media)
+        if wait_for_retriever:
+            for _ in range(240):
+                if retriever.status() != "loading":
+                    break
+                time.sleep(0.5)
+    block = _system_block(corpus)
+    MEDIA, MEDIA_BY_ID, RETRIEVER = media, {m["id"]: m for m in media}, retriever
+    _SYSTEM_BLOCK, SYSTEM_PROMPT = block, block[0]["text"]
+    _store.update(sig=sig, generated_at=kb.get("generated_at"), works=len(kb.get("works") or []), media=len(extra))
+    print(f"[store] using knowledge of {_store['generated_at']}: {_store['works']} works, {len(extra)} photographs and films")
+
+
+def _fetch_store():
+    req = urllib.request.Request(STORE_URL, headers={"User-Agent": "ask-anton", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        raw = r.read(STORE_MAX_BYTES + 1)
+    if len(raw) > STORE_MAX_BYTES:
+        raise ValueError("the store's file is larger than expected")
+    kb = json.loads(raw.decode("utf-8"))
+    if not _valid_store(kb):
+        raise ValueError("the store's file is not in the expected shape")
+    return kb, raw
+
+
+def _store_loop():
+    while True:
+        try:
+            kb, raw = _fetch_store()
+            _apply_store(kb, wait_for_retriever=True)
+            try:
+                STORE_CACHE.write_bytes(raw)
+            except Exception:
+                pass
+            _store["error"] = None
+        except urllib.error.HTTPError as e:
+            # 404: nothing published for the Ask yet. Keep what we have.
+            _store["error"] = f"HTTP {e.code}"
+        except Exception as e:
+            _store["error"] = repr(e)[:200]
+            print(f"[store] keeping the last knowledge: {e!r}")
+        _store["checked_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        time.sleep(STORE_REFRESH)
+
+
+if STORE_URL.lower() != "off":
+    try:
+        if STORE_CACHE.exists():
+            _cached = json.loads(STORE_CACHE.read_text(encoding="utf-8"))
+            if _valid_store(_cached):
+                _apply_store(_cached, wait_for_retriever=False)
+    except Exception as e:
+        print(f"[store] cached knowledge unreadable, waiting for a fresh copy: {e!r}")
+    threading.Thread(target=_store_loop, daemon=True).start()
 
 
 def _prep(req: AskRequest, request: Request):
@@ -597,6 +697,7 @@ def config() -> dict:
         "turnstile_sitekey": TURNSTILE_SITEKEY or None,
         "retrieval": RETRIEVER.status(),
         "media_items": len(MEDIA),
+        "store": {k: v for k, v in _store.items() if k != "sig"},
         "tts": bool(ELEVEN_KEY),
         "telemetry": telemetry.enabled(),
         "env": {
