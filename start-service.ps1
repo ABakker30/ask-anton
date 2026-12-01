@@ -23,6 +23,9 @@ foreach ($n in 'ANTHROPIC_API_KEY','TURNSTILE_SECRET','TURNSTILE_SITEKEY','SUPAB
     $v = [Environment]::GetEnvironmentVariable($n,'Machine')
     if ($v) { [Environment]::SetEnvironmentVariable($n,$v,'Process') }
 }
+# Which other sites may ask from their own pages (the art-platform piece pages). A Machine-scope
+# ASK_ALLOWED_ORIGINS on the box overrides this.
+if (-not $env:ASK_ALLOWED_ORIGINS) { $env:ASK_ALLOWED_ORIGINS = 'https://abakker30.github.io' }
 ("key length = " + ([Environment]::GetEnvironmentVariable('ANTHROPIC_API_KEY','Process')).Length) | Out-File $log -Append -Encoding ascii
 
 $venvPy  = Join-Path $here ".venv\Scripts\python.exe"
